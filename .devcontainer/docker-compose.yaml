@@ -1,0 +1,38 @@
+services:
+  foar:
+    build:
+      context: ..
+      dockerfile: .devcontainer/Dockerfile
+      target: runtime
+
+    # Add GPU access (runtime: nvidia covers older Docker, deploy covers Compose v2+)
+    runtime: nvidia
+
+    deploy:
+      resources:
+        reservations:
+          devices:
+            - capabilities: [gpu]
+
+    environment:
+      NCCL_IB_DISABLE: "1"
+      NCCL_DEBUG: "WARN"
+      NCCL_P2P_DISABLE: "0"
+      NCCL_SHM_DISABLE: "0"
+
+    ulimits:
+      memlock: -1
+      stack: 67108864
+
+    volumes:
+      - ..:/home/otokatli/workspace/FoAR
+
+    network_mode: "host"
+
+    stdin_open: true
+    tty: true
+
+    shm_size: "16gb"
+
+    # Keep container running for the devcontainer to attach to
+    command: sleep infinity
