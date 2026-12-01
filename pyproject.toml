@@ -1,0 +1,39 @@
+[project]
+name = "foar"
+version = "2.0.0"
+description = "FoAR: force-aware reactive policy, training stack rewritten for modern NVIDIA GPUs (Blackwell / RTX 50xx)"
+readme = "README.md"
+requires-python = ">=3.12"
+dependencies = [
+    # PyPI torch 2.15 wheels are built for CUDA 13.x and include Blackwell (sm_120) kernels.
+    "torch>=2.9",
+    "torchvision>=0.24",
+    "diffusers>=0.35",
+    "numpy>=2.0",
+    "einops>=0.8",
+    "pillow>=11",
+    "tqdm>=4.67",
+    "matplotlib>=3.9",
+    "tyro>=0.9",
+]
+
+[project.optional-dependencies]
+# Open3D is only used for optional point-cloud visualisation.
+vis = ["open3d>=0.19"]
+dev = ["pytest>=8"]
+
+[project.scripts]
+foar-preprocess = "foar.data.preprocess:main"
+foar-train = "foar.train:main"
+foar-evaluate = "foar.evaluate:main"
+foar-synthetic = "foar.data.synthetic:main"
+
+[build-system]
+requires = ["setuptools>=75"]
+build-backend = "setuptools.build_meta"
+
+[tool.setuptools.packages.find]
+include = ["foar*"]
+
+[tool.pytest.ini_options]
+testpaths = ["tests"]
