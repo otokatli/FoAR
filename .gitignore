@@ -1,10 +1,10 @@
 # User-defined Files
 .DS_Store
 */.DS_Store
-data
-data/
-logs
-logs/
+/data
+/data/
+/logs
+/logs/
 dependencies/
 
 # Byte-compiled / optimized / DLL files
