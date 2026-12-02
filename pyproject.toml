@@ -15,6 +15,7 @@ dependencies = [
     "tqdm>=4.67",
     "matplotlib>=3.9",
     "tyro>=0.9",
+    "tensorboard>=2.18",
 ]
 
 [project.optional-dependencies]

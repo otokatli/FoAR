@@ -67,6 +67,23 @@ Useful flags: `--batch-size` (32 GB of VRAM allows much more than 64; scale `--l
 
 Checkpoints contain the model, optimizer and scheduler state plus the config. 10% of episodes are held out for validation by default (`--data.val-fraction`); validation loss is logged every `--val-epochs` epochs and plotted to `<ckpt-dir>/loss.png`.
 
+## Monitoring training
+
+Each run writes to its `--ckpt-dir`:
+
+- `tb/`: TensorBoard event files. Watch live with `tensorboard --logdir logs` and open http://localhost:6006.
+- `metrics.jsonl`: the same scalars, one JSON object per line (survives a killed run; easy to load with pandas).
+- `loss.png`, `config.json` and the checkpoints.
+
+| Group | Scalars | When |
+| --- | --- | --- |
+| `train/` | `loss`, `action_loss`, `cls_loss`, `cls_accuracy`, `grad_norm`, `lr` | every `--log-steps` (50) steps |
+| `perf/` | `samples_per_sec`, `step_time_ms`, `data_wait_ms`, `data_wait_frac`; per epoch `epoch_time_s`, `peak_gpu_mem_gb` | same |
+| `val/` | `action_loss`, `cls_loss`, `cls_accuracy` on held-out episodes | every `--val-epochs` (10) |
+| `eval/` | `trans_mm`, `rot_deg`, `grip_mm` (+ `_first` for the first step), `contact_accuracy` / `precision` / `recall` | every `--eval-epochs` (50) on `--eval-max-batches` (20) batches |
+
+`perf/data_wait_frac` is the share of time the training loop waited for the data loader. If it stays above ~0.1, raise `--num-workers`; if it is near 0, the GPU is the bottleneck and a larger `--batch-size` may help. Use `--no-tensorboard` to only write `metrics.jsonl`, and `--eval-epochs 0` to skip the periodic action evaluation.
+
 ## Offline evaluation
 
 ```bash

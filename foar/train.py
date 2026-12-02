@@ -20,7 +20,9 @@ from diffusers.optimization import get_cosine_schedule_with_warmup
 from torch.utils.data import DataLoader
 
 from foar.data.dataset import Collate, DataConfig, FoARDataset, worker_init_fn
+from foar.metrics import action_metrics, to_device
 from foar.model import FoAR, ModelConfig
+from foar.tracking import RunLogger
 
 
 @dataclass
@@ -46,6 +48,13 @@ class TrainConfig:
     save_epochs: int = 100
     val_epochs: int = 10
     log_steps: int = 50
+    """Log training scalars (console, TensorBoard, metrics.jsonl) every N optimizer steps."""
+    eval_epochs: int = 50
+    """Every N epochs, sample actions on held-out episodes and log mm / deg errors (0 disables)."""
+    eval_max_batches: int | None = 20
+    """Batches used by the periodic action evaluation (None = whole validation split)."""
+    tensorboard: bool = True
+    """Write TensorBoard event files to ``<ckpt_dir>/tb``."""
     seed: int = 233
     device: str = "cuda" if torch.cuda.is_available() else "cpu"
     bf16: bool = True
@@ -78,10 +87,6 @@ def make_loader(cfg: TrainConfig, subset: str) -> DataLoader | None:
     )
 
 
-def to_device(batch: dict, device: str) -> dict:
-    return {k: v.to(device, non_blocking=True) for k, v in batch.items()}
-
-
 def compile_dense_parts(model: FoAR) -> None:
     model.sparse_transformer = torch.compile(model.sparse_transformer)
     model.force_transformer = torch.compile(model.force_transformer)
@@ -104,20 +109,28 @@ def load_model(ckpt_path: str, device: str = "cpu") -> tuple[FoAR, dict]:
 
 
 @torch.no_grad()
-def validate(model: FoAR, loader: DataLoader, cfg: TrainConfig, autocast) -> tuple[float, float]:
+def validate(model: FoAR, loader: DataLoader, cfg: TrainConfig, autocast) -> dict[str, float]:
+    """Diffusion / contact losses and contact accuracy on the held-out episodes."""
     model.eval()
     tot_a = torch.zeros((), device=cfg.device)
     tot_c = torch.zeros((), device=cfg.device)
-    n = 0
+    correct = torch.zeros((), device=cfg.device)
+    n_batches, n_samples = 0, 0
     for batch in loader:
         b = to_device(batch, cfg.device)
         with autocast():
-            la, lc = model(b["coords"], b["feats"], b["force"], b["image"], b["action_normalized"], b["contact"])
+            la, lc, logit = model(b["coords"], b["feats"], b["force"], b["image"], b["action_normalized"], b["contact"])
         tot_a += la.detach()
         tot_c += lc.detach()
-        n += 1
+        correct += ((logit > 0).float() == b["contact"]).sum()
+        n_batches += 1
+        n_samples += b["contact"].shape[0]
     model.train()
-    return (tot_a / max(n, 1)).item(), (tot_c / max(n, 1)).item()
+    return {
+        "action_loss": (tot_a / max(n_batches, 1)).item(),
+        "cls_loss": (tot_c / max(n_batches, 1)).item(),
+        "cls_accuracy": (correct / max(n_samples, 1)).item(),
+    }
 
 
 def train(cfg: TrainConfig) -> str:
@@ -185,43 +198,115 @@ def train(cfg: TrainConfig) -> str:
         )
         return path
 
+    logger = RunLogger(cfg.ckpt_dir, tensorboard=cfg.tensorboard, purge_step=step if cfg.resume else None)
+    logger.text("config", "```\n" + json.dumps(dataclasses.asdict(cfg), indent=2) + "\n```")
+    params = [p for p in model.parameters() if p.requires_grad]
+    max_norm = cfg.grad_clip if cfg.grad_clip else float("inf")  # inf = measure the norm without clipping
+
     model.train()
     done = False
     last = None
     for epoch in range(start_epoch, cfg.num_epochs):
-        sum_loss = torch.zeros((), device=cfg.device)
-        sum_action = torch.zeros((), device=cfg.device)
-        n, t0, samples = 0, time.perf_counter(), 0
-        for batch in train_loader:
+        if cuda:
+            torch.cuda.reset_peak_memory_stats()
+        epoch_t0 = time.perf_counter()
+        # running sums since the last log line (kept on the GPU: no host sync per step)
+        win = {k: torch.zeros((), device=cfg.device) for k in ("loss", "action", "cls", "correct", "grad_norm")}
+        win_steps = win_samples = 0
+        win_t0, win_wait = time.perf_counter(), 0.0
+        ep_loss = torch.zeros((), device=cfg.device)
+        ep_action = torch.zeros((), device=cfg.device)
+        ep_cls = torch.zeros((), device=cfg.device)
+        ep_steps = 0
+        it = iter(train_loader)
+        while True:
+            t_fetch = time.perf_counter()
+            try:
+                batch = next(it)
+            except StopIteration:
+                break
             b = to_device(batch, cfg.device)
+            win_wait += time.perf_counter() - t_fetch  # host time blocked on the data loader
             with autocast():
-                loss_action, loss_cls = model(b["coords"], b["feats"], b["force"], b["image"], b["action_normalized"], b["contact"])
+                loss_action, loss_cls, logit = model(b["coords"], b["feats"], b["force"], b["image"], b["action_normalized"], b["contact"])
                 loss = loss_action + cfg.alpha * loss_cls
             optimizer.zero_grad(set_to_none=True)
             loss.backward()
-            if cfg.grad_clip:
-                torch.nn.utils.clip_grad_norm_(model.parameters(), cfg.grad_clip)
+            grad_norm = torch.nn.utils.clip_grad_norm_(params, max_norm)
             optimizer.step()
             scheduler.step()
-            sum_loss += loss.detach()
-            sum_action += loss_action.detach()
-            n += 1
+
+            bs = b["force"].shape[0]
+            win["loss"] += loss.detach()
+            win["action"] += loss_action.detach()
+            win["cls"] += loss_cls.detach()
+            win["correct"] += ((logit > 0).float() == b["contact"]).sum()
+            win["grad_norm"] += grad_norm.detach()
+            ep_loss += loss.detach()
+            ep_action += loss_action.detach()
+            ep_cls += loss_cls.detach()
+            win_steps += 1
+            win_samples += bs
+            ep_steps += 1
             step += 1
-            samples += b["force"].shape[0]
+
             if step % cfg.log_steps == 0:
-                rate = samples / (time.perf_counter() - t0)
-                print(f"epoch {epoch} step {step} loss {(sum_loss / n).item():.5f} action {(sum_action / n).item():.5f} "
-                      f"lr {scheduler.get_last_lr()[0]:.2e} {rate:.0f} samples/s")  # fmt: skip
+                if cuda:
+                    torch.cuda.synchronize()  # so the window's wall time includes all queued GPU work
+                elapsed = time.perf_counter() - win_t0
+                scalars = {
+                    "train/loss": (win["loss"] / win_steps).item(),
+                    "train/action_loss": (win["action"] / win_steps).item(),
+                    "train/cls_loss": (win["cls"] / win_steps).item(),
+                    "train/cls_accuracy": (win["correct"] / win_samples).item(),
+                    "train/grad_norm": (win["grad_norm"] / win_steps).item(),
+                    "train/lr": scheduler.get_last_lr()[0],
+                    "perf/samples_per_sec": win_samples / elapsed,
+                    "perf/step_time_ms": 1000.0 * elapsed / win_steps,
+                    "perf/data_wait_ms": 1000.0 * win_wait / win_steps,
+                    "perf/data_wait_frac": win_wait / elapsed,
+                }
+                logger.log(scalars, step, epoch)
+                print(f"epoch {epoch} step {step} loss {scalars['train/loss']:.5f} action {scalars['train/action_loss']:.5f} "
+                      f"cls {scalars['train/cls_loss']:.4f} acc {scalars['train/cls_accuracy']:.3f} "
+                      f"grad {scalars['train/grad_norm']:.3f} lr {scalars['train/lr']:.2e} "
+                      f"{scalars['perf/samples_per_sec']:.0f} samples/s, data wait {100 * scalars['perf/data_wait_frac']:.0f}%")  # fmt: skip
+                win = {k: torch.zeros_like(v) for k, v in win.items()}
+                win_steps = win_samples = 0
+                win_t0, win_wait = time.perf_counter(), 0.0
             if cfg.max_steps is not None and step >= cfg.max_steps:
                 done = True
                 break
-        avg = (sum_loss / max(n, 1)).item()
-        avg_action = (sum_action / max(n, 1)).item()
-        record = {"epoch": epoch, "loss": avg, "action_loss": avg_action}
-        if val_loader is not None and ((epoch + 1) % cfg.val_epochs == 0 or done or epoch + 1 == cfg.num_epochs):
-            record["val_action_loss"], record["val_cls_loss"] = validate(model, val_loader, cfg, autocast)
+
+        final_epoch = done or epoch + 1 == cfg.num_epochs
+        record = {
+            "epoch": epoch,
+            "loss": (ep_loss / max(ep_steps, 1)).item(),
+            "action_loss": (ep_action / max(ep_steps, 1)).item(),
+            "cls_loss": (ep_cls / max(ep_steps, 1)).item(),
+        }
+        epoch_scalars = {
+            "epoch/loss": record["loss"],
+            "epoch/action_loss": record["action_loss"],
+            "epoch/cls_loss": record["cls_loss"],
+            "perf/epoch_time_s": time.perf_counter() - epoch_t0,
+        }
+        if cuda:
+            epoch_scalars["perf/peak_gpu_mem_gb"] = torch.cuda.max_memory_allocated() / 1024**3
+        if val_loader is not None and ((epoch + 1) % cfg.val_epochs == 0 or final_epoch):
+            val = validate(model, val_loader, cfg, autocast)
+            record["val_action_loss"], record["val_cls_loss"] = val["action_loss"], val["cls_loss"]
+            epoch_scalars.update({f"val/{k}": v for k, v in val.items()})
+        if val_loader is not None and cfg.eval_epochs > 0 and ((epoch + 1) % cfg.eval_epochs == 0 or final_epoch):
+            m = action_metrics(model, val_loader, cfg.device, bf16=use_bf16, max_batches=cfg.eval_max_batches, seed=cfg.seed)
+            model.train()
+            for k in ("trans_mm", "rot_deg", "grip_mm", "trans_mm_first", "rot_deg_first",
+                      "contact_accuracy", "contact_precision", "contact_recall"):  # fmt: skip
+                epoch_scalars[f"eval/{k}"] = m[k]
+                record[f"eval_{k}"] = m[k]
+        logger.log(epoch_scalars, step, epoch)
         history.append(record)
-        print(json.dumps(record))
+        print(json.dumps({**record, **{k: v for k, v in epoch_scalars.items() if k.startswith("perf/")}}))
         if (epoch + 1) % cfg.save_epochs == 0:
             save(f"policy_epoch_{epoch + 1}_seed_{cfg.seed}.ckpt", epoch)
             plot_history(history, cfg.ckpt_dir)
@@ -231,6 +316,7 @@ def train(cfg: TrainConfig) -> str:
 
     path = save("policy_last.ckpt", last if last is not None else start_epoch)
     plot_history(history, cfg.ckpt_dir)
+    logger.close()
     print(f"saved {path}")
     return path
 

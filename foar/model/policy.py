@@ -163,11 +163,11 @@ class FoAR(nn.Module):
         return torch.cat([sparse_readout, force_readout.to(sparse_readout.dtype)], dim=1), logit
 
     def forward(self, coords, feats, force, image_u8, actions, contact):
-        """Training: returns (action diffusion loss, contact BCE loss)."""
+        """Training: returns (action diffusion loss, contact BCE loss, contact logits (B,))."""
         cond, logit = self.encode(coords, feats, force, image_u8)
         loss_action = self.action_decoder.compute_loss(cond, actions)
         loss_cls = F.binary_cross_entropy_with_logits(logit.float(), contact)
-        return loss_action, loss_cls
+        return loss_action, loss_cls, logit.detach()
 
     @torch.no_grad()
     def predict(self, coords, feats, force, image_u8, num_inference_steps: int | None = None, generator=None):

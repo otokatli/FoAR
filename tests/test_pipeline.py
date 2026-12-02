@@ -11,6 +11,7 @@ from foar.data.preprocess import PreprocessConfig, preprocess
 from foar.data.synthetic import SyntheticConfig, make
 from foar.evaluate import EvalConfig, evaluate
 from foar.model import ModelConfig
+from foar.tracking import read_metrics
 from foar.train import TrainConfig, load_model, train
 
 
@@ -28,7 +29,7 @@ def small_cfg(cache, tmp_path, **kw):
                         dim_feedforward=128, num_encoder_layers=1, pretrained_classifier=False, num_inference_steps=4)
     return TrainConfig(data=data, model=model, ckpt_dir=str(tmp_path / "ckpt"), batch_size=4, num_epochs=2,
                        warmup_steps=1, num_workers=0, device="cpu", compile=False, bf16=False, log_steps=1,
-                       val_epochs=1, save_epochs=1, **kw)
+                       val_epochs=1, save_epochs=1, eval_epochs=1, eval_max_batches=1, **kw)
 
 
 def test_split_is_deterministic_and_disjoint():
@@ -69,7 +70,20 @@ def test_train_resume_and_evaluate(cache, tmp_path):
     model, ckpt = load_model(path)
     assert ckpt["step"] == 3 and "val_action_loss" in ckpt["history"][-1]
     assert all(np.isfinite(h["loss"]) for h in ckpt["history"])
+    # logging: TensorBoard events + metrics.jsonl with train, perf, val and eval scalars
+    ckpt_dir = tmp_path / "ckpt"
+    assert any(p.name.startswith("events.out.tfevents") for p in (ckpt_dir / "tb").iterdir())
+    rows = read_metrics(str(ckpt_dir / "metrics.jsonl"))
+    keys = set().union(*rows)
+    for k in ("train/loss", "train/cls_loss", "train/cls_accuracy", "train/grad_norm", "train/lr",
+              "perf/samples_per_sec", "perf/data_wait_frac", "perf/epoch_time_s",
+              "val/action_loss", "val/cls_accuracy", "eval/trans_mm", "eval/rot_deg", "eval/contact_accuracy"):
+        assert k in keys, k
+    assert [r["step"] for r in rows if "train/loss" in r] == [1, 2, 3]
+    assert all(np.isfinite(v) for r in rows for k, v in r.items() if "/" in k)
     path2 = train(dataclasses.replace(cfg, resume=path, max_steps=5))
+    steps = [r["step"] for r in read_metrics(str(ckpt_dir / "metrics.jsonl")) if "train/loss" in r]
+    assert steps == [1, 2, 3, 4, 5]
     _, ckpt2 = load_model(path2)
     assert ckpt2["step"] == 5
     m = evaluate(EvalConfig(ckpt=path2, batch_size=4, num_workers=0, device="cpu", bf16=False))
